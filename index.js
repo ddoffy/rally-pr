@@ -18,7 +18,7 @@ var restApi = rally({
   requestOptions: {
     headers: {
       "X-RallyIntegrationName": "Rally-PR", //while optional, it is good practice to
-      "X-RallyIntegrationVendor": "<Intergration name>", //provide this header information
+      "X-RallyIntegrationVendor": "rally-pr", //provide this header information
       "X-RallyIntegrationVersion": "1.0",
     },
     //any additional request options (proxy options, timeouts, etc.)

@@ -14,6 +14,7 @@
   "author": "D. Doffy",
   "license": "ISC",
   "dependencies": {
+    "chalk": "^5.6.2",
     "commander": "^12.1.0",
     "dotenv": "^16.4.5",
     "inquirer": "^9.3.0",
