@@ -4,10 +4,14 @@ import { program } from "commander";
 import chalk from "chalk";
 import inquirer from "inquirer";
 import { execFile } from "child_process";
+import { promisify } from "util";
 import rally from "rally";
 import dotenv from "dotenv";
 
 dotenv.config();
+
+const run = promisify(execFile);
+const GITHUB_API = process.env.GITHUB_API_URL || "https://api.github.com";
 
 var restApi = rally({
   //user: "userName", //required if no api key, defaults to process.env.RALLY_USERNAME
@@ -27,8 +31,41 @@ var restApi = rally({
 
 var queryUtils = rally.util.query;
 
-function onError(error) {
-  console.log("Failure!", error);
+
+// Parse owner/repo from an SSH or HTTPS GitHub remote URL.
+function parseRemote(url) {
+  const m = url.trim().match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/);
+  if (!m) throw new Error(`Cannot parse a GitHub owner/repo from remote "${url.trim()}".`);
+  return { owner: m[1], repo: m[2] };
+}
+
+async function github(path, options = {}) {
+  const res = await fetch(`${GITHUB_API}${path}`, {
+    ...options,
+    headers: {
+      Accept: "application/vnd.github+json",
+      Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "rally-pr",
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const detail = (data.errors || []).map((e) => e.message || e.code).join("; ");
+    throw new Error(`GitHub API ${res.status}: ${data.message || res.statusText}${detail ? ` (${detail})` : ""}`);
+  }
+  return data;
+}
+
+async function createPullRequest({ title, body, branchName }) {
+  const { stdout } = await run("git", ["remote", "get-url", "origin"]);
+  const { owner, repo } = parseRemote(stdout);
+  const { default_branch: base } = await github(`/repos/${owner}/${repo}`);
+  return github(`/repos/${owner}/${repo}/pulls`, {
+    method: "POST",
+    body: JSON.stringify({ title, body, head: branchName, base }),
+  });
 }
 
 program
@@ -36,81 +73,62 @@ program
   .description(
     "A simple CLI for generating PR with US number or defect number in the title."
   )
-  .action(() => {
-    inquirer
-      .prompt([
+  .action(async () => {
+    try {
+      if (!process.env.GITHUB_TOKEN) {
+        throw new Error("GITHUB_TOKEN is not set. Create a token with pull-request write access and export it.");
+      }
+      if (!process.env.RALLY_API_KEY) {
+        throw new Error("RALLY_API_KEY is not set.");
+      }
+
+      const answers = await inquirer.prompt([
         {
           type: "input",
           name: "title",
           message: "Enter the title of the PR: ",
         },
-      ])
-      .then((answers) => {
-        execFile("git", ["branch", "--show-current"], (err, stdout) => {
-          if (err) {
-            console.error(err);
-            return;
-          }
+      ]);
 
-          var branchName = stdout.trim();
-          let cardNumber = branchName.split("/")[1];
-          if (!cardNumber || !/^(US|DE)\d+$/.test(cardNumber)) {
-            console.error(
-              `Branch "${branchName}" does not match feature/US123456 or bugfix/DE123456.`
-            );
-            return;
-          }
-          let type = "hierarchicalrequirement";
-          if (cardNumber.startsWith("US")) {
-            type = "hierarchicalrequirement";
-          } else if (cardNumber.startsWith("DE")) {
-            type = "defect";
-          }
-          restApi.query(
-            {
-              type: type,
-              start: 1,
-              limit: Infinity,
-              order: "Rank",
-              fetch: ["FormattedID", "Name", "ScheduleState"],
-              query: queryUtils.where("FormattedID", "=", cardNumber),
-            },
-            function (error, result) {
-              if (error) {
-                onError(error);
-              } else {
-                console.log("Success!", result);
-                let title = "";
-                if (result.Results.length > 0) {
-                  title = `${cardNumber} - ${result.Results[0].Name}`;
+      const { stdout } = await run("git", ["branch", "--show-current"]);
+      const branchName = stdout.trim();
+      const cardNumber = branchName.split("/")[1];
+      if (!cardNumber || !/^(US|DE)\d+$/.test(cardNumber)) {
+        throw new Error(
+          `Branch "${branchName}" does not match feature/US123456 or bugfix/DE123456.`
+        );
+      }
+      const type = cardNumber.startsWith("DE") ? "defect" : "hierarchicalrequirement";
 
-                  if (answers.title) {
-                    title = `${title} - ${answers.title}`;
-                  }
+      const result = await new Promise((resolve, reject) =>
+        restApi.query(
+          {
+            type,
+            start: 1,
+            limit: Infinity,
+            order: "Rank",
+            fetch: ["FormattedID", "Name", "ScheduleState"],
+            query: queryUtils.where("FormattedID", "=", cardNumber),
+          },
+          (error, res) => (error ? reject(error) : resolve(res))
+        )
+      );
 
-                  console.log(chalk.green("Title: "), title);
+      if (result.Results.length === 0) {
+        throw new Error(`${cardNumber} was not found in Rally.`);
+      }
+      const item = result.Results[0];
+      let title = `${cardNumber} - ${item.Name}`;
+      if (answers.title) title = `${title} - ${answers.title}`;
+      const body = `[${cardNumber}](${item._ref}): ${item.Name}`;
 
-                  let body = `[${cardNumber}](${result.Results[0]._ref}): ${result.Results[0].Name}`;
-
-                  // Arguments are passed as an array, so no shell is involved
-                  // and titles containing quotes or $() cannot inject commands.
-                  execFile(
-                    "gh",
-                    ["pr", "create", "--title", title, "--body", body],
-                    (err, stdout, stderr) => {
-                      if (err) {
-                        console.error(stderr || err);
-                        return;
-                      }
-                      console.log(stdout);
-                    }
-                  );
-                }
-              }
-            }
-          );
-        });
-      });
+      console.log(chalk.green("Title: "), title);
+      const pr = await createPullRequest({ title, body, branchName });
+      console.log(chalk.green("Created: "), pr.html_url);
+    } catch (error) {
+      console.error(chalk.red("Failure!"), error.message);
+      process.exitCode = 1;
+    }
   });
 
 program.parse(process.argv);
