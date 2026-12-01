@@ -1,0 +1,5 @@
+#!/usr/bin/env node
+// Thin launcher: hides Node deprecation warnings from dependencies unless -v/--verbose is passed.
+const verbose = process.argv.includes("-v") || process.argv.includes("--verbose");
+if (!verbose) process.noDeprecation = true;
+await import("../index.js");

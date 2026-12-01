@@ -3,132 +3,205 @@
 import { program } from "commander";
 import chalk from "chalk";
 import inquirer from "inquirer";
+import dotenv from "dotenv";
 import { execFile } from "child_process";
 import { promisify } from "util";
-import rally from "rally";
-import dotenv from "dotenv";
+import { COMMANDS, buildHelpText } from "./commands.js";
+import {
+  ITEM_TYPES,
+  resolveType,
+  normalizeCardId,
+  entryForCard,
+  cardFromBranch,
+  rallyLink,
+  buildTitle,
+  parseReviewers,
+} from "./lib/card.js";
+import { parseRemote, apiBase, createGithubClient } from "./lib/github.js";
+import { createRallyClient } from "./lib/rally.js";
 
 dotenv.config();
 
 const run = promisify(execFile);
-const GITHUB_API = process.env.GITHUB_API_URL || "https://api.github.com";
+const RALLY_SERVER = process.env.RALLY_SERVER || "https://rally1.rallydev.com";
 
-var restApi = rally({
-  //user: "userName", //required if no api key, defaults to process.env.RALLY_USERNAME
-  //pass: "password", //required if no api key, defaults to process.env.RALLY_PASSWORD
-  apiKey: process.env.RALLY_API_KEY, //preferred, required if no user/pass, defaults to process.env.RALLY_API_KEY
-  apiVersion: "v2.0", //this is the default and may be omitted
-  server: "https://rally1.rallydev.com", //this is the default and may be omitted
-  requestOptions: {
-    headers: {
-      "X-RallyIntegrationName": "Rally-PR", //while optional, it is good practice to
-      "X-RallyIntegrationVendor": "rally-pr", //provide this header information
-      "X-RallyIntegrationVersion": "1.0",
-    },
-    //any additional request options (proxy options, timeouts, etc.)
-  },
-});
+// ---------- helpers ----------
 
-var queryUtils = rally.util.query;
-
-
-// Parse owner/repo from an SSH or HTTPS GitHub remote URL.
-function parseRemote(url) {
-  const m = url.trim().match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/);
-  if (!m) throw new Error(`Cannot parse a GitHub owner/repo from remote "${url.trim()}".`);
-  return { owner: m[1], repo: m[2] };
+function requireEnv(...names) {
+  const missing = names.filter((n) => !process.env[n]);
+  if (missing.length) throw new Error(`Missing environment variable(s): ${missing.join(", ")}`);
 }
 
-async function github(path, options = {}) {
-  const res = await fetch(`${GITHUB_API}${path}`, {
-    ...options,
-    headers: {
-      Accept: "application/vnd.github+json",
-      Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "rally-pr",
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-    },
+const git = async (...args) => (await run("git", args)).stdout.trim();
+
+const rallyClient = () => {
+  requireEnv("RALLY_API_KEY");
+  return createRallyClient({ apiKey: process.env.RALLY_API_KEY, server: RALLY_SERVER });
+};
+
+async function githubContext() {
+  requireEnv("GITHUB_TOKEN");
+  const { host, owner, repo } = parseRemote(await git("remote", "get-url", "origin"));
+  const client = createGithubClient({
+    token: process.env.GITHUB_TOKEN,
+    baseUrl: apiBase(host, process.env.GITHUB_API_URL),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const detail = (data.errors || []).map((e) => e.message || e.code).join("; ");
-    throw new Error(`GitHub API ${res.status}: ${data.message || res.statusText}${detail ? ` (${detail})` : ""}`);
+  return { client, owner, repo };
+}
+
+/** Card from --card, otherwise from the current branch name. */
+async function resolveCard(cardOption) {
+  if (cardOption) return normalizeCardId(cardOption);
+  const branch = await git("branch", "--show-current");
+  const card = cardFromBranch(branch);
+  if (!card) {
+    throw new Error(
+      `Branch "${branch}" has no card id (expected e.g. feature/US123456 or bugfix/DE123456). Use --card <id>.`
+    );
   }
-  return data;
+  return card;
 }
 
-async function createPullRequest({ title, body, branchName }) {
-  const { stdout } = await run("git", ["remote", "get-url", "origin"]);
-  const { owner, repo } = parseRemote(stdout);
-  const { default_branch: base } = await github(`/repos/${owner}/${repo}`);
-  return github(`/repos/${owner}/${repo}/pulls`, {
-    method: "POST",
-    body: JSON.stringify({ title, body, head: branchName, base }),
-  });
+async function fetchItem(rally, card) {
+  const entry = entryForCard(card);
+  const item = await rally.findItem(card, entry.type);
+  if (!item) throw new Error(`${card} was not found in Rally.`);
+  return { item, entry };
+}
+
+const linkFor = (item, entry) =>
+  rallyLink({ server: RALLY_SERVER, formattedId: item.FormattedID, objectId: item.ObjectID, name: item.Name }, entry);
+
+/** Wrap an action: print a clean error and set the exit code instead of throwing a stack trace. */
+const action = (fn) => async (...args) => {
+  try {
+    await fn(...args);
+  } catch (error) {
+    console.error(chalk.red("Failure!"), error.message || error);
+    process.exitCode = 1;
+  }
+};
+
+// ---------- default command: create PR ----------
+
+async function createPr(options) {
+  const rally = rallyClient();
+  const gh = await githubContext();
+
+  const card = await resolveCard(options.card);
+  console.error(chalk.green("Card:"), card);
+  const { item, entry } = await fetchItem(rally, card);
+
+  let suffix;
+  if (options.title) {
+    ({ title: suffix } = await inquirer.prompt([
+      { type: "input", name: "title", message: "Enter the title of the PR: " },
+    ]));
+  }
+  const title = buildTitle(card, item.Name, suffix);
+  const body = linkFor(item, entry);
+  console.error(chalk.green("Title:"), title);
+
+  const head = await git("branch", "--show-current");
+  const base = await gh.client.getDefaultBranch(gh);
+  const pr = await gh.client.createPullRequest({ ...gh, title, body, head, base });
+
+  const reviewers = parseReviewers(process.env.REVIEWERS);
+  if (reviewers.length) {
+    try {
+      await gh.client.requestReviewers({ ...gh, number: pr.number, reviewers });
+    } catch (error) {
+      // The PR already exists; a reviewer problem should not hide its URL.
+      console.error(chalk.yellow("Could not request reviewers:"), error.message);
+    }
+  }
+
+  if (options.format === "text") {
+    console.log(`PR created: ${pr.html_url}`);
+    console.log(body);
+  } else {
+    console.log(JSON.stringify({ card, title, body, pr_url: pr.html_url }));
+  }
 }
 
 program
-  .version("1.0.0")
-  .description(
-    "A simple CLI for generating PR with US number or defect number in the title."
-  )
-  .action(async () => {
-    try {
-      if (!process.env.GITHUB_TOKEN) {
-        throw new Error("GITHUB_TOKEN is not set. Create a token with pull-request write access and export it.");
-      }
-      if (!process.env.RALLY_API_KEY) {
-        throw new Error("RALLY_API_KEY is not set.");
-      }
+  .option("-n, --no-title", "Do not ask for PR title")
+  .option("-v, --verbose", "Show Node.js warnings")
+  .option("-c, --card <id>", "Rally card ID (US##### or DE#####); use when the branch name has no card id")
+  .option("-f, --format <fmt>", "Output format: json | text", "json")
+  .description("Create a GitHub PR titled and linked from a Rally user story or defect.")
+  .action(action(createPr));
 
-      const answers = await inquirer.prompt([
-        {
-          type: "input",
-          name: "title",
-          message: "Enter the title of the PR: ",
-        },
-      ]);
+// ---------- link ----------
 
-      const { stdout } = await run("git", ["branch", "--show-current"]);
-      const branchName = stdout.trim();
-      const cardNumber = branchName.split("/")[1];
-      if (!cardNumber || !/^(US|DE)\d+$/.test(cardNumber)) {
-        throw new Error(
-          `Branch "${branchName}" does not match feature/US123456 or bugfix/DE123456.`
-        );
-      }
-      const type = cardNumber.startsWith("DE") ? "defect" : "hierarchicalrequirement";
+program
+  .command(COMMANDS.link.usage)
+  .description(COMMANDS.link.description)
+  .argument(...Object.values(COMMANDS.link.arguments[0]))
+  .addHelpText("after", buildHelpText(COMMANDS.link))
+  .action(
+    action(async (id) => {
+      const { item, entry } = await fetchItem(rallyClient(), normalizeCardId(id));
+      console.log(linkFor(item, entry));
+    })
+  );
 
-      const result = await new Promise((resolve, reject) =>
-        restApi.query(
-          {
-            type,
-            start: 1,
-            limit: Infinity,
-            order: "Rank",
-            fetch: ["FormattedID", "Name", "ScheduleState"],
-            query: queryUtils.where("FormattedID", "=", cardNumber),
-          },
-          (error, res) => (error ? reject(error) : resolve(res))
+// ---------- search ----------
+
+program
+  .command(COMMANDS.search.usage)
+  .description(COMMANDS.search.description)
+  .argument(...Object.values(COMMANDS.search.arguments[0]))
+  .option(COMMANDS.search.options[0].flags, COMMANDS.search.options[0].description, COMMANDS.search.options[0].defaultValue)
+  .option(COMMANDS.search.options[1].flags, COMMANDS.search.options[1].description, COMMANDS.search.options[1].defaultValue)
+  .option(COMMANDS.search.options[2].flags, COMMANDS.search.options[2].description, COMMANDS.search.options[2].defaultValue)
+  .addHelpText("after", buildHelpText(COMMANDS.search))
+  .action(
+    action(async (terms, opts) => {
+      const term = terms.join(" ").trim();
+      if (!term) throw new Error("Please provide a search term");
+
+      const requested = String(opts.type || "all").toLowerCase();
+      const entries = requested === "all" ? Object.values(ITEM_TYPES) : [resolveType(requested)];
+      if (!entries[0]) throw new Error(`Unknown --type "${opts.type}". Use: us, de, fe, ep, or all`);
+
+      const limit = Math.max(1, parseInt(opts.limit, 10) || 20);
+      const rally = rallyClient();
+      const found = (
+        await Promise.all(
+          entries.map(async (entry) =>
+            (await rally.search(entry.type, term, { limit, includeDescription: opts.description })).map(
+              (r) => ({ ...r, entry })
+            )
+          )
         )
-      );
+      ).flat();
 
-      if (result.Results.length === 0) {
-        throw new Error(`${cardNumber} was not found in Rally.`);
+      if (found.length === 0) {
+        console.error(`No results found for "${term}"`);
+        return;
       }
-      const item = result.Results[0];
-      let title = `${cardNumber} - ${item.Name}`;
-      if (answers.title) title = `${title} - ${answers.title}`;
-      const body = `[${cardNumber}](${item._ref}): ${item.Name}`;
+      for (const { entry, ...item } of found.slice(0, limit)) console.log(linkFor(item, entry));
+    })
+  );
 
-      console.log(chalk.green("Title: "), title);
-      const pr = await createPullRequest({ title, body, branchName });
-      console.log(chalk.green("Created: "), pr.html_url);
-    } catch (error) {
-      console.error(chalk.red("Failure!"), error.message);
-      process.exitCode = 1;
-    }
-  });
+// ---------- copy ----------
+
+program
+  .command(COMMANDS.copy.usage)
+  .description(COMMANDS.copy.description)
+  .addHelpText("after", buildHelpText(COMMANDS.copy))
+  .action(
+    action(async () => {
+      const gh = await githubContext();
+      const head = await git("branch", "--show-current");
+      const pr = await gh.client.findOpenPullRequest({ ...gh, head });
+      if (!pr) throw new Error(`No open pull request found for branch "${head}".`);
+      console.log(`PR: ${pr.html_url}`);
+
+      const { item, entry } = await fetchItem(rallyClient(), await resolveCard(program.opts().card));
+      console.log(linkFor(item, entry));
+    })
+  );
 
 program.parse(process.argv);

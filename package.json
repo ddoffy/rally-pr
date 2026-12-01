@@ -1,6 +1,6 @@
 {
   "bin": {
-    "rally-pr": "./index.js"
+    "rally-pr": "./bin/rally-pr"
   },
   "name": "rally-pr",
   "version": "1.0.0",
@@ -8,7 +8,7 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test",
     "start": "node index.js"
   },
   "author": "D. Doffy",
@@ -22,5 +22,13 @@
   },
   "engines": {
     "node": ">=18"
-  }
+  },
+  "files": [
+    "bin",
+    "lib",
+    "index.js",
+    "commands.js",
+    "README.md",
+    "LICENSE"
+  ]
 }
