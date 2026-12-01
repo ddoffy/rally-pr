@@ -3,7 +3,7 @@
 import { program } from "commander";
 import chalk from "chalk";
 import inquirer from "inquirer";
-import cp from "child_process";
+import { execFile } from "child_process";
 import rally from "rally";
 import dotenv from "dotenv";
 
@@ -46,18 +46,20 @@ program
         },
       ])
       .then((answers) => {
-        cp.exec("git branch --show-current", (err, stdout, stderr) => {
+        execFile("git", ["branch", "--show-current"], (err, stdout) => {
           if (err) {
             console.error(err);
-            return;
-          }
-          if (stderr) {
-            console.error(stderr);
             return;
           }
 
           var branchName = stdout.trim();
           let cardNumber = branchName.split("/")[1];
+          if (!cardNumber || !/^(US|DE)\d+$/.test(cardNumber)) {
+            console.error(
+              `Branch "${branchName}" does not match feature/US123456 or bugfix/DE123456.`
+            );
+            return;
+          }
           let type = "hierarchicalrequirement";
           if (cardNumber.startsWith("US")) {
             type = "hierarchicalrequirement";
@@ -90,19 +92,14 @@ program
 
                   let body = `[${cardNumber}](${result.Results[0]._ref}): ${result.Results[0].Name}`;
 
-                  cp.exec(
-                    "gh pr create --title '" +
-                      title +
-                      "' --body '" +
-                      body +
-                      "'",
+                  // Arguments are passed as an array, so no shell is involved
+                  // and titles containing quotes or $() cannot inject commands.
+                  execFile(
+                    "gh",
+                    ["pr", "create", "--title", title, "--body", body],
                     (err, stdout, stderr) => {
                       if (err) {
-                        console.error(err);
-                        return;
-                      }
-                      if (stderr) {
-                        console.error(stderr);
+                        console.error(stderr || err);
                         return;
                       }
                       console.log(stdout);

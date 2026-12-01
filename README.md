@@ -47,4 +47,4 @@ Enter an optional title suffix when prompted. The PR is created on the current b
 
 ## License
 
-ISC, as declared in `package.json`.
+ISC. See [LICENSE](LICENSE).
